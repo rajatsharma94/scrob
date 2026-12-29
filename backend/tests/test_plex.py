@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -96,6 +97,8 @@ class PlexLookupTests(unittest.IsolatedAsyncioTestCase):
 
     async def _run(self, coro_fn, handler):
         plex._index_cache.clear()
+        plex._episode_index_cache.clear()
+        plex._episode_index_locks.clear()
         transport = httpx.MockTransport(handler)
         with patch.object(
             plex.httpx,
@@ -126,6 +129,34 @@ class PlexLookupTests(unittest.IsolatedAsyncioTestCase):
 
         item = await self._run(lambda: plex.find_episode_by_ids("http://plex.local", "t", 1396, 2, 2), handler)
         self.assertEqual(item["ratingKey"], "202")
+
+    async def test_find_episode_by_ids_fetches_a_shows_episode_list_once(self) -> None:
+        """Watched episodes Plex doesn't have must not refetch the list each."""
+        all_leaves = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal all_leaves
+            path = request.url.path
+            if path == "/library/sections":
+                return httpx.Response(200, json=_SECTIONS)
+            if path == "/library/sections/1/all":
+                return httpx.Response(200, json={"MediaContainer": {"Metadata": []}})
+            if path == "/library/sections/2/all":
+                return httpx.Response(200, json=_SHOWS)
+            if path == "/library/metadata/100/allLeaves":
+                all_leaves += 1
+                return httpx.Response(200, json={"MediaContainer": {"Metadata": [
+                    {"ratingKey": "201", "parentIndex": 1, "index": 1},
+                ]}})
+            self.fail(f"Unexpected Plex path: {path}")
+
+        async def lookups():
+            return await asyncio.gather(*[
+                plex.find_episode_by_ids("http://plex.local", "t", 1396, 2, episode) for episode in range(1, 21)
+            ])
+
+        self.assertEqual(await self._run(lookups, handler), [None] * 20)
+        self.assertEqual(all_leaves, 1)
 
     async def test_find_movie_by_tmdb_id_uses_library_index(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

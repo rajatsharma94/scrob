@@ -201,6 +201,32 @@ async def _get_tmdb_index(url: str, token: str) -> Dict[str, Dict[int, str]]:
         return index
 
 
+# One show's episodes, kept for as long as the show index above. A push looks up
+# every watched episode Plex doesn't have, and without this each of them fetched
+# the show's whole episode list again.
+_episode_index_cache: Dict[tuple, tuple] = {}
+_episode_index_locks: Dict[tuple, asyncio.Lock] = {}
+
+
+async def _get_episode_index(url: str, token: str, show_key: str) -> Dict[tuple, str]:
+    """Return {(season, episode): ratingKey} for one show."""
+    key = (url.rstrip("/"), show_key)
+    cached = _episode_index_cache.get(key)
+    if cached and time.monotonic() - cached[0] < _INDEX_TTL:
+        return cached[1]
+    async with _episode_index_locks.setdefault(key, asyncio.Lock()):
+        cached = _episode_index_cache.get(key)
+        if cached and time.monotonic() - cached[0] < _INDEX_TTL:
+            return cached[1]
+        data = await _get(f"{key[0]}/library/metadata/{show_key}/allLeaves", token, params={"includeGuids": 1})
+        index: Dict[tuple, str] = {}
+        for item in data.get("MediaContainer", {}).get("Metadata", []):
+            if item.get("ratingKey"):
+                index.setdefault((item.get("parentIndex"), item.get("index")), str(item["ratingKey"]))
+        _episode_index_cache[key] = (time.monotonic(), index)
+        return index
+
+
 async def find_movie_by_tmdb_id(url: str, token: str, tmdb_id: int) -> Optional[Dict]:
     """Search all Plex libraries for a movie by TMDB ID. Returns the item (with Media/Part detail) or None."""
     try:
@@ -216,15 +242,8 @@ async def find_episode_by_ids(url: str, token: str, series_tmdb_id: int, season:
         show_key = (await _get_tmdb_index(url, token))["show"].get(int(series_tmdb_id))
         if not show_key:
             return None
-        data = await _get(
-            f"{url.rstrip('/')}/library/metadata/{show_key}/allLeaves",
-            token,
-            params={"includeGuids": 1},
-        )
-        for item in data.get("MediaContainer", {}).get("Metadata", []):
-            if item.get("parentIndex") == season and item.get("index") == episode and item.get("ratingKey"):
-                return await get_item(url, token, str(item["ratingKey"]))
-        return None
+        rating_key = (await _get_episode_index(url, token, show_key)).get((season, episode))
+        return await get_item(url, token, rating_key) if rating_key else None
     except Exception:
         return None
 
